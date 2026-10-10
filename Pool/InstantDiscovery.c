@@ -4,6 +4,7 @@
 #include <netinet/in.h>
 #include <avahi-common/error.h>
 #include <avahi-common/malloc.h>
+#include <avahi-common/timeval.h>
 #include <avahi-common/alternative.h>
 
 #define REPLICATOR_MDNS_SERVICE  "_replicator._tcp"  //
@@ -33,9 +34,8 @@ static void HandleClientError(struct InstantDiscovery* discovery)
       (discovery->error == AVAHI_ERR_NO_DAEMON)    ||
       (discovery->error == AVAHI_ERR_TIMEOUT))
   {
-    poll             = discovery->poll;
-    interval.tv_sec  =  RESTART_TIMEOUT / 1000;
-    interval.tv_usec = (RESTART_TIMEOUT % 1000) * 1000;
+    poll = discovery->poll;
+    avahi_elapse_time(&interval, RESTART_TIMEOUT, 0);
 
     if (discovery->timeout != NULL)
     {
