@@ -2041,8 +2041,12 @@ static int PrepareWritingBlockList(struct InstantReplicator* replicator, struct 
   }
 
   if (!(cookie = FindCookie(replicator, task->name)) ||
+      (task->peer->card == NULL) ||
+      !(cookie->regions[task->peer->card->number]) ||
       (ReserveRequestItemList(replicator, task->transfer.count) < 0))
   {
+    // Without a memory region of this card (ibv_reg_mr() has failed) the WRITE after the CAS would
+    // have no local key, the task is completed before anything is locked at the peer
     TransmitTaskComplete(replicator, task);
     return -1;
   }
@@ -2476,10 +2480,10 @@ static void HandleCompletedExchange(struct InstantReplicator* replicator, struct
     if ((status == IBV_WC_SUCCESS)                                                &&
         (ReserveRequestItemList(replicator, 2 * INSTANT_BATCH_LENGTH_LIMIT) == 0) &&
         (pool    = FindReliablePool(replicator->indexer, task->name, 1))          &&
-        (cookie  = EnsureCookie(replicator, pool)))
+        (cookie  = EnsureCookie(replicator, pool))                                 &&
+        (card    = peer->card)                                                     &&
+        (region  = cookie->regions[card->number]))
     {
-      card   = peer->card;
-      region = cookie->regions[card->number];
       share  = cookie->share;
       memory = share->memory;
       buffer = task->transfer.buffer;
