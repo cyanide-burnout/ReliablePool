@@ -400,7 +400,13 @@ static int ExpandMemory(struct ReliablePool* pool)
     number --;
     block         = (struct ReliableBlock*)(memory->data + (size_t)memory->size * (size_t)number);
     block->number = number;
-    last          = (last != NULL) ? last : block;
+
+    if (last == NULL)
+    {
+      // The first block linked is the tail of the chain, its link gets the head of the free list by the exchange below
+      last = block;
+    }
+
     atomic_store_explicit(&block->next, head, memory_order_relaxed);
     head = ((uint64_t)atomic_fetch_add_explicit(&block->tag, 1, memory_order_relaxed) << 32) | number;
   }
