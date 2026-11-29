@@ -338,9 +338,12 @@ static struct ReliablePool* UseExistingMemory(int handle, const char* name, size
 static int ExpandMemory(struct ReliablePool* pool)
 {
   size_t size;
+  uint64_t head;
+  uint64_t current;
   uint32_t length;
   uint32_t number;
   struct stat status;
+  struct ReliableBlock* last;
   struct ReliableBlock* block;
   struct ReliableShare* share;
   struct ReliableMemory* memory;
@@ -383,14 +386,36 @@ static int ExpandMemory(struct ReliablePool* pool)
 
   atomic_store_explicit(&share->weight, RELIABLE_WEIGHT_STRONG, memory_order_relaxed);
 
-  for (number = atomic_load_explicit(&memory->length, memory_order_relaxed); number < length; ++ number)
+  // The new blocks are linked among themselves, published by the length and only then put on the
+  // free list by one exchange. A crash before the length leaves them unreachable, and the next
+  // expansion links them again; a crash after it leaves them out of the free list. Blocks put on
+  // the list before the length would be pushed once more by the next expansion after a restart,
+  // and one block would be given to two owners
+
+  head = (uint64_t)UINT32_MAX;
+  last = NULL;
+
+  for (number = length; number > atomic_load_explicit(&memory->length, memory_order_relaxed); )
   {
+    number --;
     block         = (struct ReliableBlock*)(memory->data + (size_t)memory->size * (size_t)number);
     block->number = number;
-    PushFreeBlock(memory, block);
+    last          = (last != NULL) ? last : block;
+    atomic_store_explicit(&block->next, head, memory_order_relaxed);
+    head = ((uint64_t)atomic_fetch_add_explicit(&block->tag, 1, memory_order_relaxed) << 32) | number;
   }
 
   atomic_store_explicit(&memory->length, length, memory_order_release);
+
+  if (last != NULL)
+  {
+    do
+    {
+      current = atomic_load_explicit(&memory->free, memory_order_relaxed);
+      atomic_store_explicit(&last->next, current, memory_order_relaxed);
+    }
+    while (!atomic_compare_exchange_weak_explicit(&memory->free, &current, head, memory_order_release, memory_order_relaxed));
+  }
 
   UnlockFile(pool->handle);
   pthread_rwlock_unlock(&pool->lock);
