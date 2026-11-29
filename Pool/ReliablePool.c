@@ -32,19 +32,25 @@ static inline int AcquireBlock(ATOMIC(uint32_t)* counter)
   return -1;
 }
 
-static inline void PushFreeBlock(struct ReliableMemory* memory, struct ReliableBlock* block)
+static inline void PushFreeBlockRange(struct ReliableMemory* memory, struct ReliableBlock* first, struct ReliableBlock* last)
 {
   uint64_t current;
   uint64_t next;
 
-  next = ((uint64_t)atomic_fetch_add_explicit(&block->tag, 1, memory_order_relaxed) << 32) | block->number;
+  // The blocks from first to last are linked already, only the link of the last one is set here
+  next = ((uint64_t)atomic_fetch_add_explicit(&first->tag, 1, memory_order_relaxed) << 32) | first->number;
 
   do
   {
     current = atomic_load_explicit(&memory->free, memory_order_relaxed);
-    atomic_store_explicit(&block->next, current, memory_order_relaxed);
+    atomic_store_explicit(&last->next, current, memory_order_relaxed);
   }
   while (!atomic_compare_exchange_weak_explicit(&memory->free, &current, next, memory_order_release, memory_order_relaxed));
+}
+
+static inline void PushFreeBlock(struct ReliableMemory* memory, struct ReliableBlock* block)
+{
+  PushFreeBlockRange(memory, block, block);
 }
 
 static inline int CheckShareCapacity(struct ReliableShare* share, uint32_t number)
@@ -338,12 +344,11 @@ static struct ReliablePool* UseExistingMemory(int handle, const char* name, size
 static int ExpandMemory(struct ReliablePool* pool)
 {
   size_t size;
-  uint64_t head;
-  uint64_t current;
   uint32_t length;
   uint32_t number;
   struct stat status;
   struct ReliableBlock* last;
+  struct ReliableBlock* first;
   struct ReliableBlock* block;
   struct ReliableShare* share;
   struct ReliableMemory* memory;
@@ -392,8 +397,8 @@ static int ExpandMemory(struct ReliablePool* pool)
   // the list before the length would be pushed once more by the next expansion after a restart,
   // and one block would be given to two owners
 
-  head = (uint64_t)UINT32_MAX;
-  last = NULL;
+  first = NULL;
+  last  = NULL;
 
   for (number = length; number > atomic_load_explicit(&memory->length, memory_order_relaxed); )
   {
@@ -403,24 +408,22 @@ static int ExpandMemory(struct ReliablePool* pool)
 
     if (last == NULL)
     {
-      // The first block linked is the tail of the chain, its link gets the head of the free list by the exchange below
+      // The first block linked is the tail of the range, PushFreeBlockRange() links it to the free list
       last = block;
     }
+    else
+    {
+      atomic_store_explicit(&block->next, ((uint64_t)atomic_fetch_add_explicit(&first->tag, 1, memory_order_relaxed) << 32) | first->number, memory_order_relaxed);
+    }
 
-    atomic_store_explicit(&block->next, head, memory_order_relaxed);
-    head = ((uint64_t)atomic_fetch_add_explicit(&block->tag, 1, memory_order_relaxed) << 32) | number;
+    first = block;
   }
 
   atomic_store_explicit(&memory->length, length, memory_order_release);
 
-  if (last != NULL)
+  if (first != NULL)
   {
-    do
-    {
-      current = atomic_load_explicit(&memory->free, memory_order_relaxed);
-      atomic_store_explicit(&last->next, current, memory_order_relaxed);
-    }
-    while (!atomic_compare_exchange_weak_explicit(&memory->free, &current, head, memory_order_release, memory_order_relaxed));
+    PushFreeBlockRange(memory, first, last);
   }
 
   UnlockFile(pool->handle);
