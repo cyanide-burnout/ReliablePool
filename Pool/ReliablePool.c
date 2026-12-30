@@ -15,6 +15,7 @@
 _Static_assert((offsetof(struct ReliableBlock, next)   % sizeof(uint64_t))      == 0, "ReliableBlock.next must be 64-bit aligned");
 _Static_assert((offsetof(struct ReliableBlock, mark)   % sizeof(uint64_t))      == 0, "ReliableBlock.mark must be 64-bit aligned");
 _Static_assert((offsetof(struct ReliableBlock, data)   % __BIGGEST_ALIGNMENT__) == 0, "ReliableBlock.data must be aligned to __BIGGEST_ALIGNMENT__");
+_Static_assert((offsetof(struct ReliableMemory, tag)   % sizeof(uint64_t))      == 0, "ReliableMemory.tag must be 64-bit aligned");
 _Static_assert((offsetof(struct ReliableMemory, floor) % sizeof(uint64_t))      == 0, "ReliableMemory.floor must be 64-bit aligned");
 _Static_assert((offsetof(struct ReliableMemory, free)  % sizeof(uint64_t))      == 0, "ReliableMemory.free must be 64-bit aligned");
 _Static_assert((offsetof(struct ReliableMemory, data)  % __BIGGEST_ALIGNMENT__) == 0, "ReliableMemory.data must be aligned to __BIGGEST_ALIGNMENT__");
@@ -30,6 +31,28 @@ static inline int AcquireBlock(ATOMIC(uint32_t)* counter)
       return 0;
 
   return -1;
+}
+
+static inline int CheckMemoryTag(struct ReliablePool* pool, struct ReliableMemory* memory)
+{
+  return -(atomic_load_explicit(&memory->tag, memory_order_acquire) != pool->tag);
+}
+
+static inline uint32_t ReleaseBlock(struct ReliablePool* pool, struct ReliableMemory* memory, struct ReliableBlock* block)
+{
+  uint32_t value;
+
+  value = atomic_load_explicit(&block->count, memory_order_acquire);
+
+  // A reset has dropped all references taken before it, the count belongs to new owners then.
+  // The result is the count before the release, zero when there was nothing to release
+
+  while ((value != 0) &&
+         (CheckMemoryTag(pool, memory) == 0))
+    if (atomic_compare_exchange_weak_explicit(&block->count, &value, value - 1, memory_order_acq_rel, memory_order_acquire))
+      return value;
+
+  return 0;
 }
 
 static inline void PushFreeBlockRange(struct ReliableMemory* memory, struct ReliableBlock* first, struct ReliableBlock* last)
@@ -192,6 +215,7 @@ static void ReleasePool(struct ReliablePool* pool)
 
 static struct ReliablePool* CreateNewMemory(int handle, const char* name, size_t size, size_t length, uint32_t flags, struct ReliableMonitor* monitor)
 {
+  uint64_t tag;
   uint32_t number;
   struct ReliablePool* pool;
   struct ReliableShare* share;
@@ -211,7 +235,11 @@ static struct ReliablePool* CreateNewMemory(int handle, const char* name, size_t
     return NULL;
   }
 
+  // The file might hold a pool of another format, still opened by other processes
+  tag = atomic_load_explicit(&memory->tag, memory_order_relaxed) + 1;
+
   memset(memory, 0, sizeof(struct ReliableMemory));
+  atomic_store_explicit(&memory->tag, tag, memory_order_release);
 
   number        = (size - sizeof(struct ReliableMemory)) / length;
   memory->size  = length;
@@ -223,6 +251,7 @@ static struct ReliablePool* CreateNewMemory(int handle, const char* name, size_t
   pool->share   = share;
   pool->handle  = handle;
   pool->grain   = size;
+  pool->tag     = tag;
   share->memory = memory;
   share->size   = size;
 
@@ -283,8 +312,15 @@ static struct ReliablePool* UseExistingMemory(int handle, const char* name, size
     return NULL;
   }
 
+  if (flags & RELIABLE_FLAG_RESET)
+  {
+    // Has to be done before any change of blocks: references of other processes become invalid from now on
+    atomic_fetch_add_explicit(&memory->tag, 1, memory_order_seq_cst);
+  }
+
   pool->handle  = handle;
   pool->grain   = grain;
+  pool->tag     = atomic_load_explicit(&memory->tag, memory_order_acquire);
   pool->share   = share;
   share->memory = memory;
   share->size   = size;
@@ -533,6 +569,17 @@ int UpdateReliablePool(struct ReliablePool* pool)
   return 1;
 }
 
+int CheckReliablePool(struct ReliablePool* pool)
+{
+  int result;
+
+  pthread_rwlock_rdlock(&pool->lock);
+  result = CheckMemoryTag(pool, pool->share->memory) * ESTALE;
+  pthread_rwlock_unlock(&pool->lock);
+
+  return result;
+}
+
 void* AllocateReliableBlock(struct ReliableDescriptor* descriptor, struct ReliablePool* pool, int type)
 {
   struct ReliableBlock* block;
@@ -545,6 +592,13 @@ void* AllocateReliableBlock(struct ReliableDescriptor* descriptor, struct Reliab
 
     share  = pool->share;
     memory = share->memory;
+
+    if (CheckMemoryTag(pool, memory) < 0)
+    {
+      // The pool belongs to another process now
+      pthread_rwlock_unlock(&pool->lock);
+      break;
+    }
 
     if (PopFreeBlock(share, &block) < 0)
     {
@@ -620,7 +674,8 @@ void* AttachReliableBlock(struct ReliableDescriptor* descriptor, struct Reliable
   share  = pool->share;
   memory = share->memory;
 
-  if ((CheckShareCapacity(share, number) < 0) ||
+  if ((CheckMemoryTag(pool, memory)      < 0) ||
+      (CheckShareCapacity(share, number) < 0) ||
       (number >= atomic_load_explicit(&memory->length, memory_order_acquire)))
   {
     pthread_rwlock_unlock(&pool->lock);
@@ -646,10 +701,11 @@ void* AttachReliableBlock(struct ReliableDescriptor* descriptor, struct Reliable
 
   pthread_rwlock_unlock(&pool->lock);
 
-  if ((any == 0) &&
-      (tag != atomic_load_explicit(&block->tag, memory_order_acquire)))
+  if ((CheckMemoryTag(pool, memory) < 0) ||
+      ((any == 0) &&
+       (tag != atomic_load_explicit(&block->tag, memory_order_acquire))))
   {
-    // The block was recycled between the check of the tag and the acquisition of the count
+    // The pool was reset or the block was recycled between the check and the acquisition of the count
     ReleaseReliableBlock(descriptor, RELIABLE_TYPE_FREE);
     return NULL;
   }
@@ -665,7 +721,8 @@ void* ShareReliableBlock(const struct ReliableDescriptor* source, struct Reliabl
   struct ReliableShare* share;
   struct ReliableBlock* block;
 
-  if (source->pool != NULL)
+  if ((source->pool != NULL) &&
+      (CheckMemoryTag(source->pool, source->share->memory) == 0))
   {
     pool  = destination->pool  = source->pool;
     share = destination->share = source->share;
@@ -699,7 +756,7 @@ void ReleaseReliableBlock(struct ReliableDescriptor* descriptor, int type)
     // The type is stable while the count is held
     current = atomic_load_explicit(&block->type, memory_order_acquire);
 
-    if (atomic_fetch_sub_explicit(&block->count, 1, memory_order_acq_rel) == 1)
+    if (ReleaseBlock(pool, share->memory, block) == 1)
     {
       if (atomic_compare_exchange_strong_explicit(&block->type, &current, (uint32_t)type, memory_order_acq_rel, memory_order_relaxed))
       {
@@ -764,6 +821,13 @@ uint32_t ReserveReliableBlock(struct ReliablePool* pool, uuid_t identifier, int 
 
     share  = pool->share;
     memory = share->memory;
+
+    if (CheckMemoryTag(pool, memory) < 0)
+    {
+      // The pool belongs to another process now
+      pthread_rwlock_unlock(&pool->lock);
+      break;
+    }
 
     if (PopFreeBlock(share, &block) < 0)
     {
@@ -831,6 +895,12 @@ int FreeReliableBlock(struct ReliablePool* pool, uint32_t number, uuid_t identif
 
   share  = pool->share;
   memory = share->memory;
+
+  if (CheckMemoryTag(pool, memory) < 0)
+  {
+    pthread_rwlock_unlock(&pool->lock);
+    return -ESTALE;
+  }
 
   if ((CheckShareCapacity(share, number) < 0) ||
       (number >= atomic_load_explicit(&memory->length, memory_order_acquire)))

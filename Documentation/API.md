@@ -36,6 +36,7 @@ A pool is a file or a `memfd` mapped with `MAP_SHARED`. The mapping starts with
 | `length` | Number of blocks |
 | `free` | Head of the lock-free free list (tag in the high 32 bits, block number in the low 32 bits) |
 | `floor` | Floor of tokens reserved by `InstantReplicator` |
+| `tag` | Generation of the pool, incremented by every reset |
 | `name` | Pool name, `RELIABLE_MEMORY_NAME_LENGTH` (8) bytes, not necessarily NUL-terminated |
 
 Every block starts with a header:
@@ -103,6 +104,9 @@ Blocks of other types, and recoverable blocks when `function` is `NULL`, are fre
 `RELIABLE_FLAG_RESET` the pool is opened as is, which is how a second process attaches to a pool
 that is in use.
 
+A reset increments `tag` in the header, before any block is touched. References taken
+earlier by other processes are void from then on, see `CheckReliablePool()`.
+
 ```c
 typedef int (*ReliableRecoveryFunction)(struct ReliablePool* pool, struct ReliableBlock* block, void* closure);
 ```
@@ -119,6 +123,13 @@ drops the reference of the caller. The memory stays mapped while blocks hold ref
 `UpdateReliablePool()` remaps the pool after another process has grown the file. Returns `1` when
 the mapping was replaced, `0` when it is current, a negative errno on failure. Allocation and
 attachment call it as needed.
+
+`CheckReliablePool()` returns `0` while the pool is valid and `-ESTALE` once another process has
+reset it. In a stale pool `AllocateReliableBlock()`, `AttachReliableBlock()` and
+`ShareReliableBlock()` return `NULL`, `ReserveReliableBlock()` returns `UINT32_MAX`,
+`FreeReliableBlock()` returns `-ESTALE`, and `ReleaseReliableBlock()` leaves the block alone, since
+its count belongs to new owners. The data of blocks still held may belong to another object. The
+process has to release the pool and open it again.
 
 ### Blocks
 

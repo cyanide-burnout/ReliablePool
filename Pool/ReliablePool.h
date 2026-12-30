@@ -80,7 +80,8 @@ struct ReliableMemory  // Structure behind the mmap
   ATOMIC(uint32_t) length;                 // Length of pool in blocks
   ATOMIC(uint64_t) free;                   // First free block
   ATOMIC(uint64_t) floor;                  // Floor of tokens reserved by monitors
-  uint64_t reserved[3];                    //
+  ATOMIC(uint64_t) tag;                    // Generation of pool, a reset changes it and voids references of other processes
+  uint64_t reserved[2];                    //
   char name[RELIABLE_MEMORY_NAME_LENGTH];  //
   uint8_t data[0];
 };
@@ -106,6 +107,7 @@ struct ReliablePool
   int handle;                                      // Handle of file or memfd
   time_t time;                                     // Object creation time
   size_t grain;                                    // Growth of expansion
+  uint64_t tag;                                    // Generation of memory at the opening
   struct ReliableShare* share;                     // Active memory share
   pthread_rwlock_t lock;                           // Lock for expand operation
   ATOMIC(uint32_t) count;                          // Count of references
@@ -123,6 +125,10 @@ struct ReliableDescriptor
 struct ReliablePool* CreateReliablePool(int handle, const char* name, size_t length, uint32_t flags, struct ReliableMonitor* monitor, ReliableRecoveryFunction function, void* closure);
 void ReleaseReliablePool(struct ReliablePool* pool);
 int UpdateReliablePool(struct ReliablePool* pool);
+
+// Returns -ESTALE when another process has reset the pool since it was opened here:
+// blocks held are not ours any more, the pool has to be released and opened again
+int CheckReliablePool(struct ReliablePool* pool);
 
 void* AllocateReliableBlock(struct ReliableDescriptor* descriptor, struct ReliablePool* pool, int type);
 void* AttachReliableBlock(struct ReliableDescriptor* descriptor, struct ReliablePool* pool, uint32_t number, uint32_t tag, int any);

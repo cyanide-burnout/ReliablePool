@@ -313,4 +313,11 @@ happens to be the last one, the type passed decides the fate of the block, as fo
 `UpdateReliablePool()`, which allocation and attachment call when needed; creation and growth are
 serialized with OFD locks on the descriptor.
 
+A reset by the owner, which is what its restart does, drops all references, those of living
+processes too. It also changes the `tag` of the pool, so a process that opened the pool before the
+last reset can neither take new references nor release the old ones, and does not disturb the new
+owners of the blocks. It should call `CheckReliablePool()` before it reads or writes a block it has
+been holding, and open the pool again on `-ESTALE`. The check and the access are two steps: a reset
+between them is not excluded, so a write from another process has to tolerate it.
+
 TetraPack uses this to give a Lua extension direct read access to the call state of its core.

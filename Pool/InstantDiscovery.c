@@ -35,6 +35,7 @@ static void HandleClientError(struct InstantDiscovery* discovery)
       (discovery->error == AVAHI_ERR_TIMEOUT))
   {
     poll = discovery->poll;
+
     avahi_elapse_time(&interval, RESTART_TIMEOUT, 0);
 
     if (discovery->timeout != NULL)
