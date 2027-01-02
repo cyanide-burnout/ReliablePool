@@ -41,7 +41,8 @@ Constants: `module.RELIABLE_TYPE_FREE`, `module.RELIABLE_TYPE_RECOVERABLE`,
   file descriptor.
 - The pool owns the descriptor and closes it on `pool:close()` or garbage collection.
 - With a `recover` function the pool is opened with `RELIABLE_FLAG_RESET`; without it the pool is
-  opened as is (flags 0), which is how a second process maps a pool in use.
+  opened as is (flags 0), which is how a second process maps a pool in use. A file with another
+  block size or name is then refused.
 
 ### Recovery
 
@@ -65,6 +66,10 @@ Constants: `module.RELIABLE_TYPE_FREE`, `module.RELIABLE_TYPE_RECOVERABLE`,
 |---|---|---|
 | pool | `size` (block size), `length` (number of blocks) | — |
 | block | `type`, `number`, `count`, `mark`, `tag`, `identifier` | `length`, `data` (binary string) |
+
+After another process has reset the pool, its blocks belong to new owners: properties and `verify()`
+raise `block is stale`, only `release()` still works. The pool has to be opened again. The check does
+not stop a reset that comes right after it.
 
 Writing `data` copies the string into the block and sets `length` to its size; both are limited by
 the block capacity.

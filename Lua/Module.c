@@ -45,6 +45,15 @@ static struct ReliableDescriptor* GetDescriptor(lua_State* state)
   return descriptor;
 }
 
+static void CheckDescriptor(lua_State* state, struct ReliableDescriptor* descriptor)
+{
+  if (CheckReliablePool(descriptor->pool) < 0)
+  {
+    // Another process has reset the pool, the block belongs to a new owner. It still can be released
+    luaL_error(state, "block is stale");
+  }
+}
+
 static size_t GetBlockCapacity(struct ReliableDescriptor* descriptor)
 {
   struct ReliableShare* share;
@@ -209,7 +218,10 @@ static int VerifyBlock(lua_State* state)
   int result;
 
   descriptor = GetDescriptor(state);
-  result     = VerifyReliableBlockIntegrity(descriptor->block);
+
+  CheckDescriptor(state, descriptor);
+
+  result = VerifyReliableBlockIntegrity(descriptor->block);
 
   lua_pushboolean(state, result);
   return 1;
@@ -227,6 +239,8 @@ static int GetBlockIndex(lua_State* state)
 
   if (strcmp(key, "release") == 0)  {  lua_pushcfunction(state, ReleaseBlock);  return 1;  }
   if (strcmp(key, "verify")  == 0)  {  lua_pushcfunction(state, VerifyBlock);   return 1;  }
+
+  CheckDescriptor(state, descriptor);
 
   block = descriptor->block;
 
@@ -259,6 +273,8 @@ static int SetBlockIndex(lua_State* state)
   size_t length;
 
   descriptor = GetDescriptor(state);
+
+  CheckDescriptor(state, descriptor);
 
   block    = descriptor->block;
   key      = luaL_checkstring(state, 2);
