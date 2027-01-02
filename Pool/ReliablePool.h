@@ -34,6 +34,14 @@ extern "C"
 
 #define RELIABLE_FLAG_RESET  (1UL << 0)
 
+// Every operation that changes counts of blocks or the free list adds RELIABLE_LOCK_USER for its time.
+// A reset takes RELIABLE_LOCK_RESET to refuse new users and to wait for the ones inside, then changes
+// the tag and holds RELIABLE_LOCK_BUILD until all blocks are recovered or freed
+
+#define RELIABLE_LOCK_RESET  1
+#define RELIABLE_LOCK_BUILD  2
+#define RELIABLE_LOCK_USER   4
+
 #define RELIABLE_MONITOR_POOL_CREATE     0
 #define RELIABLE_MONITOR_POOL_RELEASE    1
 #define RELIABLE_MONITOR_SHARE_CREATE    2
@@ -80,7 +88,8 @@ struct ReliableMemory  // Structure behind the mmap
   ATOMIC(uint32_t) length;                 // Length of pool in blocks
   ATOMIC(uint64_t) free;                   // First free block
   ATOMIC(uint64_t) floor;                  // Floor of tokens reserved by monitors
-  ATOMIC(uint64_t) tag;                    // Generation of pool, a reset changes it and voids references of other processes
+  ATOMIC(uint32_t) lock;                   // ┌ RELIABLE_LOCK_*, futex word, changes together with the tag
+  ATOMIC(uint32_t) tag;                    // └ Generation of pool, a reset changes it and voids references of other processes
   uint64_t reserved[2];                    //
   char name[RELIABLE_MEMORY_NAME_LENGTH];  //
   uint8_t data[0];
@@ -107,7 +116,7 @@ struct ReliablePool
   int handle;                                      // Handle of file or memfd
   time_t time;                                     // Object creation time
   size_t grain;                                    // Growth of expansion
-  uint64_t tag;                                    // Generation of memory at the opening
+  uint32_t tag;                                    // Generation of memory at the opening
   struct ReliableShare* share;                     // Active memory share
   pthread_rwlock_t lock;                           // Lock for expand operation
   ATOMIC(uint32_t) count;                          // Count of references
@@ -135,7 +144,9 @@ void* AttachReliableBlock(struct ReliableDescriptor* descriptor, struct Reliable
 void* ShareReliableBlock(const struct ReliableDescriptor* source, struct ReliableDescriptor* destination);
 void ReleaseReliableBlock(struct ReliableDescriptor* descriptor, int type);
 
-// Should be used inside the call of ReliableRecoveryFunction
+// Should be used inside the call of ReliableRecoveryFunction or to take over a replica, which has no references.
+// Returns NULL when the block is free already or the pool is stale. The result may differ from the data of the block passed,
+// when the pool has grown since then
 void* RecoverReliableBlock(struct ReliableDescriptor* descriptor, struct ReliablePool* pool, struct ReliableBlock* block);
 
 // Should be used by the application after rewriting a block reported by RELIABLE_MONITOR_BLOCK_DAMAGE
@@ -288,9 +299,17 @@ template<typename Type> class ReliableAllocator
             throw std::bad_alloc();
           }
 
-          RecoverReliableBlock(&container->descriptor, pool, block);
-          container->type = typeid(Type).hash_code();
-          block           = nullptr;
+          container = reinterpret_cast<Container*>(RecoverReliableBlock(&descriptor, pool, block));
+          block     = nullptr;
+
+          if (container == nullptr)
+          {
+            // The block is free already or the pool is stale
+            throw std::bad_alloc();
+          }
+
+          container->type       = typeid(Type).hash_code();
+          container->descriptor = descriptor;
           return &container->data;
         }
 
@@ -314,7 +333,17 @@ template<typename Type> class ReliableAllocator
       container  = reinterpret_cast<Container*>(reinterpret_cast<char*>(pointer) - offsetof(Container, data));
       descriptor = container->descriptor;
 
-      ReleaseReliableBlock(&descriptor, final);
+      // The descriptor is kept in the block, after a reset it may belong to another process.
+      // The copy is valid only when the pool is not stale after it. In a stale pool there is no way to know
+      // the share of the block, so the mapping stays until the process exits
+
+      std::atomic_thread_fence(std::memory_order_acquire);
+
+      if (CheckReliablePool(pool) == 0)
+      {
+        // The pool still belongs to this process
+        ReleaseReliableBlock(&descriptor, final);
+      }
     }
 
     static constexpr std::size_t length = sizeof(Container);

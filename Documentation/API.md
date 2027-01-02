@@ -36,6 +36,7 @@ A pool is a file or a `memfd` mapped with `MAP_SHARED`. The mapping starts with
 | `length` | Number of blocks |
 | `free` | Head of the lock-free free list (tag in the high 32 bits, block number in the low 32 bits) |
 | `floor` | Floor of tokens reserved by `InstantReplicator` |
+| `lock` | `RELIABLE_LOCK_*` bits of a reset and the number of operations in progress, a futex word; changes together with `tag` as one 64-bit word |
 | `tag` | Generation of the pool, incremented by every reset |
 | `name` | Pool name, `RELIABLE_MEMORY_NAME_LENGTH` (8) bytes, not necessarily NUL-terminated |
 
@@ -45,9 +46,9 @@ Every block starts with a header:
 |---|---|---|
 | `type` | local | `RELIABLE_TYPE_*` |
 | `number` | local | Block number, stable for the lifetime of the pool |
-| `next` | local | Link in the free list |
+| `next` | local | Link in the free list; `UINT64_MAX` in a block that waits for the recovery function |
 | `tag` | local | Generation, incremented every time the block returns to the free list |
-| `count` | local | Reference count |
+| `count` | local | Reference count; `UINT32_MAX` while the last reference is being released or the block is being freed |
 | `mark` | replicated | Fencing token / version mark (see [REPLICATION.md](REPLICATION.md#roles-of-hint-and-mark)) |
 | `hint` | replicated | Version of the content; odd while pending or damaged |
 | `identifier` | replicated | Global block UUID, assigned by `ReliableIndexer` |
@@ -84,12 +85,16 @@ compared with the stored name (up to 8 bytes). `monitor` is the first element of
 [monitor chain](#monitor-events), or `NULL`.
 
 - If the descriptor already holds a pool with the same magic, block size and name, the pool is
-  opened. Blocks left locked by an interrupted transfer (odd `mark`) are turned into the damaged
-  state first: `mark` 0, `hint | 1`.
-- Otherwise the file is truncated to the initial size and a new pool is created. The initial size
-  and every expansion are 1 024 blocks, rounded up to whole pages.
+  opened. With `RELIABLE_FLAG_RESET` blocks left locked by an interrupted transfer (odd `mark`) are
+  turned into the damaged state first: `mark` 0, `hint | 1`.
+- If the file is empty, or its header consists of zeros, a new pool is created with any flags.
+- Memory of another format (a different block size, name or `magic`) is replaced with a new pool only
+  with `RELIABLE_FLAG_RESET`. Without it the result is `NULL`, since the owner may be using it.
+- The initial size and every expansion are 1 024 blocks, rounded up to whole pages. The file is never
+  made shorter.
 - The descriptor is locked with an OFD write lock (`F_OFD_SETLKW`) while the pool is opened or
-  created, so several processes can open the same pool safely.
+  created. It excludes processes that have opened the file themselves; the ones that have received the
+  descriptor share its lock and are excluded by `lock` in the header.
 - Returns `NULL` on failure. The pool takes ownership of `handle` and closes it when the last
   reference to the pool is gone.
 
@@ -107,6 +112,13 @@ that is in use.
 A reset increments `tag` in the header, before any block is touched. References taken
 earlier by other processes are void from then on, see `CheckReliablePool()`.
 
+Every operation that changes counts of blocks or the free list holds `lock` in the header for its
+time. A reset refuses new operations at once and waits for the ones in progress. The wait is limited
+to one second, since a process killed inside an operation never releases the lock; the reset clears
+what it has left and builds the free list again, so blocks left out of it return. A pool opened
+without `RELIABLE_FLAG_RESET` while another process is resetting it is stale from the beginning:
+`CheckReliablePool()` returns `-ESTALE`, and it has to be opened again.
+
 ```c
 typedef int (*ReliableRecoveryFunction)(struct ReliablePool* pool, struct ReliableBlock* block, void* closure);
 ```
@@ -114,7 +126,9 @@ typedef int (*ReliableRecoveryFunction)(struct ReliablePool* pool, struct Reliab
 The recovery function runs inside `CreateReliablePool()`, after `RELIABLE_MONITOR_POOL_CREATE`
 has been delivered to the chain. To keep using a block it takes a reference with
 `RecoverReliableBlock()`; a kept block without a reference cannot be attached later, since
-`AttachReliableBlock()` requires a non-zero `count`. What the function should validate is described
+`AttachReliableBlock()` requires a non-zero `count`. The free list is complete by that time, so the
+function may allocate blocks and release any of them. A recoverable block that an earlier call has
+released to the free list is not passed to the function. What the function should validate is described
 in [RECOVERY.md](RECOVERY.md#recovery-function).
 
 `ReleaseReliablePool()` delivers `RELIABLE_MONITOR_POOL_RELEASE`, detaches the monitor chain and
@@ -172,8 +186,11 @@ also when the pool grows and is remapped. All functions return a pointer to `blo
 
   `ReliableIndexer` drops the block from its index and `InstantReplicator` sends a removal to the
   peers on every release, whatever the type.
-- `RecoverReliableBlock()` takes a reference to a block without checks. It is meant for the
-  recovery function and for taking over a replica, which arrives without a reference.
+- `RecoverReliableBlock()` takes a reference to a block that may have none. It is meant for the
+  recovery function and for taking over a replica, which arrives without a reference. Returns `NULL`
+  when the block is free already or the pool is stale. The data should be accessed by the result: when
+  the pool has grown since the block was found, the descriptor refers to the same block in the new
+  mapping.
 - `RepairReliableBlock()` returns a block reported by `RELIABLE_MONITOR_BLOCK_DAMAGE` to service
   after the application has rewritten its content: it clears the pending `hint` and inverts
   `control`, so the next tracker flush publishes the block even when the content matches the old
@@ -285,6 +302,8 @@ allocation). Each object lives in its own block together with its descriptor and
 `typeid(Type).hash_code()` of the type, so the block size of the pool must be at least
 `ReliableAllocator<Type>::size`.
 
+- After a reset by another process `deallocate()` leaves the block alone, and the mapping of the stale
+  pool stays until the process exits. `ReliableHolder` releases it.
 - `ReliableAllocator(pool, initial, final)` allocates blocks of type `initial` (default
   `RELIABLE_TYPE_RECOVERABLE`) and releases them with `final` (default `RELIABLE_TYPE_FREE`).
 - `assign(pool, block)` arms the allocator with a recovered block: the next `allocate(1)` returns

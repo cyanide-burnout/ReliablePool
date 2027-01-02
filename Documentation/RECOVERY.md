@@ -70,8 +70,9 @@ mismatching transfers.
 When an existing pool is opened with `RELIABLE_FLAG_RESET`, `CreateReliablePool()` calls the
 recovery function once for every block of type `RELIABLE_TYPE_RECOVERABLE`, before the block is
 published through `RELIABLE_MONITOR_BLOCK_RECOVER`. Blocks of type `RELIABLE_TYPE_NON_RECOVERABLE`,
-replicas among them, are freed without a call. The function returns the type the block keeps, or
-`RELIABLE_TYPE_FREE` to discard it.
+replicas among them, are freed without a call. A block that an earlier call has released to the free
+list is not offered. The function returns the type the block keeps, or `RELIABLE_TYPE_FREE` to
+discard it.
 
 A function that keeps a block has to:
 
@@ -310,13 +311,18 @@ D-Bus as `UNIX_FD`) and opens the pool with flags 0 and no recovery function, wh
 is. That process can attach to live blocks by number with `AttachReliableBlock()`, either with the
 tag of a known generation or with `any`. Releasing such a reference only drops the count; when it
 happens to be the last one, the type passed decides the fate of the block, as for the owner. Growth by one process is picked up by the others through
-`UpdateReliablePool()`, which allocation and attachment call when needed; creation and growth are
-serialized with OFD locks on the descriptor.
+`UpdateReliablePool()`, which allocation and attachment call when needed. A descriptor received from
+another process shares its OFD locks, so they do not exclude the two: growth is serialized by the
+length in the header, and a reset by `lock` and `tag`. A process that expects another block size or
+name gets `NULL` instead of the pool.
 
 A reset by the owner, which is what its restart does, drops all references, those of living
 processes too. It also changes the `tag` of the pool, so a process that opened the pool before the
 last reset can neither take new references nor release the old ones, and does not disturb the new
-owners of the blocks. It should call `CheckReliablePool()` before it reads or writes a block it has
+owners of the blocks. A release or an attachment in progress is waited for, one second at most, so
+the restart of the owner takes a second longer when a process was killed in the middle of it. A
+process stopped there for longer than that and resumed later, by a debugger for example, can still
+damage the pool. The process should call `CheckReliablePool()` before it reads or writes a block it has
 been holding, and open the pool again on `-ESTALE`. The check and the access are two steps: a reset
 between them is not excluded, so a write from another process has to tolerate it.
 
