@@ -270,6 +270,8 @@ uint32_t* CollectReliableBlockList(struct ReliableIndexer* indexer, struct Relia
   list = NULL;
   cut  = (time != NULL) ? (((uint64_t)time->tv_sec * 1000000000ULL + (uint64_t)time->tv_nsec) & ~0xffffffULL) : UINT64_MAX;
 
+  // The index is locked first: all blocks it has now are within the share taken after that
+  pthread_rwlock_rdlock(&indexer->lock);
   pthread_rwlock_rdlock(&pool->lock);
   share  = pool->share;
   memory = share->memory;
@@ -279,13 +281,11 @@ uint32_t* CollectReliableBlockList(struct ReliableIndexer* indexer, struct Relia
   memset(&key, 0, sizeof(struct ReliableIndexKey));
   memcpy(key.name, memory->name, RELIABLE_MEMORY_NAME_LENGTH);
 
-  pthread_rwlock_rdlock(&indexer->lock);
-
   if ((tree = indexer->tree) &&
       (list = (uint32_t*)malloc((tree->size + 1) * sizeof(uint32_t))))
   {
     entry  = list;
-    length = atomic_load_explicit(&memory->length, memory_order_acquire);
+    length = (uint32_t)((share->size - offsetof(struct ReliableMemory, data)) / memory->size);  // The length in the header may be ahead of the share
     record = (struct ReliableIndexRecord*)StartRedBlackIteratorFromValue(&iterator, indexer->tree, &key, REDBLACK_LINK_RIGHT);
 
     while ((record != NULL) &&
