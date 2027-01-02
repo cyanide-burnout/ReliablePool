@@ -71,8 +71,20 @@ static void AddShareCopy(struct ReliableTracker* tracker, struct ReliablePool* p
   if (new = MakeReliableShareCopy(pool, share))
   {
     pthread_rwlock_wrlock(&tracker->lock);
-    old               = (struct ReliableShare*)pool->closures[0];
-    pool->closures[0] = new;
+    old = (struct ReliableShare*)pool->closures[0];
+
+    if ((old != NULL) &&
+        (old->size > new->size))
+    {
+      // Notifications of two expansions may come in the reverse order, the larger copy stays
+      old = new;
+    }
+    else
+    {
+      // The previous copy is retired
+      pool->closures[0] = new;
+    }
+
     pthread_rwlock_unlock(&tracker->lock);
 
     RetireReliableShare(old);
@@ -297,6 +309,7 @@ static void HandleDirtyPage(struct ReliableTracker* tracker, struct ReliableTrac
   uintptr_t end;
   uint32_t last;
   uint32_t limit;
+  uint32_t length;
   uint32_t number;
 
   pool  = trackable->pool;
@@ -310,6 +323,8 @@ static void HandleDirtyPage(struct ReliableTracker* tracker, struct ReliableTrac
   {
     memory = share->memory;
     limit  = atomic_load_explicit(&memory->length, memory_order_acquire);
+    length = (uint32_t)((share->size - offsetof(struct ReliableMemory, data)) / memory->size);
+    limit  = (limit < length) ? limit : length;  // Another process may have expanded the pool beyond this share
     number = (uint32_t)((start - offsetof(struct ReliableMemory, data)) / memory->size);
     last   = (uint32_t)((end   - offsetof(struct ReliableMemory, data)) / memory->size);
 
